@@ -286,15 +286,21 @@ func corsMiddleware(origins []string) func(http.Handler) http.Handler {
 
 	methods := []string{
 		http.MethodGet, http.MethodHead, http.MethodOptions,
-		http.MethodPost, http.MethodPut, http.MethodPatch,
+		http.MethodPost, http.MethodPut, http.MethodDelete, http.MethodPatch,
 	}
 	if len(origins) == 1 && origins[0] == "*" {
-		methods = []string{http.MethodGet, http.MethodHead, http.MethodOptions}
+		methods = []string{http.MethodGet, http.MethodHead, http.MethodDelete, http.MethodOptions}
 	}
 
 	return cors.Handler(cors.Options{
 		AllowedOrigins: origins,
 		AllowedMethods: methods,
+		AllowedHeaders: []string{
+			"Authorization",
+			"Content-Type",
+			"If-None-Match",
+			"Last-Event-ID",
+		},
 		ExposedHeaders: []string{
 			"Retry-After",
 			"ETag",
@@ -419,6 +425,12 @@ func serve(ctx context.Context, addr string, handler http.Handler, certFile, key
 	ctx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// requestCtx is the base context for every request. It is cancelled when
+	// shutdown begins so long-lived streams (such as /api/upgrades/stream)
+	// end instead of holding Shutdown open until the grace period expires.
+	requestCtx, cancelRequests := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelRequests()
+
 	srv := &http.Server{
 		Addr:              addr,
 		Handler:           handler,
@@ -427,6 +439,7 @@ func serve(ctx context.Context, addr string, handler http.Handler, certFile, key
 		// WriteTimeout is left unset: the TimeoutHandler above already
 		// bounds each request, and a write deadline here would cut
 		// responses off without the clean error message it produces.
+		BaseContext: func(net.Listener) context.Context { return requestCtx },
 	}
 	if tlsEnabled {
 		srv.TLSConfig = newTLSConfig()
@@ -459,6 +472,10 @@ func serve(ctx context.Context, addr string, handler http.Handler, certFile, key
 
 	case <-ctx.Done():
 		log.Info("shutting down", "grace", shutdownGrace)
+
+		// End active streams before draining, so a connected subscriber
+		// cannot make Shutdown wait out the whole grace period.
+		cancelRequests()
 
 		shutdownCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), shutdownGrace)
 		defer cancel()
